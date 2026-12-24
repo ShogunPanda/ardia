@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { GpuiControl, gpuiSeedSession, writeGpuiAccess } from "../scripts/benchmarks/desktop/gpui-driver.mjs";
@@ -7,6 +7,7 @@ import { buildLaunchEnv, defaultDeps, pickTapVideo } from "../scripts/agent/film
 
 const [, , name, app, out] = process.argv;
 const BACK = { x: 244, y: 30 };
+const ROW = { x: 546, y: 215 };
 const AWAY = { x: 700, y: 400 };
 const sleep = (ms) => new Promise((done) => setTimeout(done, Math.max(0, ms)));
 const titles = { "/one": "Page 1", "/two": "Page 2", "/three": "Page 3" };
@@ -36,7 +37,7 @@ const mark = (label) => { marks[label] = Date.now(); };
 let ctl = null;
 let failed = null;
 try {
-  await deps.launchApp({ appCopy: copy, env: buildLaunchEnv({ dataDir: data, frameTapDir: tap }), logPath: join(out, `${name}-app.log`) });
+  await deps.launchApp({ appCopy: copy, env: buildLaunchEnv({ dataDir: data, frameTapDir: tap, extraEnv: { ARDIA_TEST: "appMenu" } }), logPath: join(out, `${name}-app.log`) });
   ctl = await GpuiControl.open(data, { timeoutMs: 90_000 });
   const rows = async () => { const listed = await ctl.must("tabs.list", {}); return Array.isArray(listed) ? listed : listed.tabs; };
   const page = async () => (await rows()).find((row) => row.url.startsWith("http"));
@@ -65,14 +66,19 @@ try {
   const opened = await ctl.must("apply", { ops: [{ op: "open", urls: ["ardia://history"], activate: true }] });
   console.log(name, "OPENED", JSON.stringify(opened).slice(0, 300));
   await sleep(2000);
-  for (const stroke of (process.argv[5] ?? "down,down,space").split(",")) { mark(`key-${Object.keys(marks).length}-${stroke}`); await key(stroke); }
-  await sleep(700);
-  mark("delete");
-  await key("backspace");
-  await sleep(1100);
-  mark("confirm");
-  await key("enter");
+  mark("point");
+  await input({ type: "move", ...ROW });
   await sleep(1300);
+  const menu = join(data, "menu.json");
+  writeFileSync(`${menu}.pick`, "remove");
+  mark("remove");
+  await input({ type: "click", ...ROW, button: "right" });
+  await need(until(5000, async () => existsSync(menu) && !existsSync(`${menu}.pick`)), "the row's menu never opened");
+  const items = JSON.parse(readFileSync(menu, "utf8"));
+  console.log(name, "MENU", JSON.stringify(items.map((item) => item.title ?? "-")));
+  if (!items.some((item) => item.id === "remove" && item.title === "Remove from History" && item.enabled)) throw new Error("no Remove from History in the menu");
+  await input({ type: "move", ...AWAY });
+  await sleep(2000);
   mark("return");
   await ctl.must("apply", { ops: [{ op: "tab.activate", tab }] });
   await sleep(1300);
