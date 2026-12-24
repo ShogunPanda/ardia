@@ -1,0 +1,2 @@
+<!doctype html><meta charset="utf-8"><title>Form</title><body style="font:24px sans-serif;padding:40px"><button id="b">Press</button> <input id="f"> <input id="p" type="password"><p id="o"></p>
+<script>const s=window.seen={clicks:0,events:{},frames:0};document.querySelector("#b").addEventListener("click",()=>s.clicks++);for(const n of ["pointerdown","mousedown","mouseup","click","keydown","keyup","beforeinput","input","visibilitychange","focus","blur"])addEventListener(n,()=>{s.events[n]=(s.events[n]||0)+1},true);</script>
