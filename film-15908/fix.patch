@@ -1,0 +1,1478 @@
+diff --git a/crates/ardia-app/src/webkit/tabs/back.rs b/crates/ardia-app/src/webkit/tabs/back.rs
+index a13c5b554f0..bf68a62780f 100644
+--- a/crates/ardia-app/src/webkit/tabs/back.rs
++++ b/crates/ardia-app/src/webkit/tabs/back.rs
+@@ -161,17 +161,23 @@ impl AppCoordinator {
+         match action {
+             Action::RemoveHistory { profile, url } => {
+                 self.forget_pages_before(profile, |page| same_entry(page, url));
++                self.forget_webkit_pages(profile, std::slice::from_ref(url));
+             }
+             Action::RemoveHistoryPages { profile, urls } => {
+                 self.forget_pages_before(profile, |page| {
+                     urls.iter().any(|url| same_entry(page, url))
+                 });
++                self.forget_webkit_pages(profile, urls);
+             }
+             Action::ClearHistory { profile, .. } => self.forget_pages_before(profile, |_| true),
+             _ => {}
+         }
+     }
+ 
++    fn forget_webkit_pages(&self, profile: &ProfileId, urls: &[String]) {
++        page::forget_history_pages(&self.store().snapshot().engine_profile(profile), urls);
++    }
++
+     pub(crate) fn forget_pages_before(&self, profile: &ProfileId, deleted: impl Fn(&str) -> bool) {
+         let state = self.store().snapshot();
+         let cleared = state.engine_profile(profile);
+diff --git a/crates/ardia-app/tests/macos_harnesses/webkit_native.rs b/crates/ardia-app/tests/macos_harnesses/webkit_native.rs
+index df3b3c51323..2038d105795 100644
+--- a/crates/ardia-app/tests/macos_harnesses/webkit_native.rs
++++ b/crates/ardia-app/tests/macos_harnesses/webkit_native.rs
+@@ -166,6 +166,12 @@ mod macos {
+                 b"<title>cookie</title>".to_vec(),
+             ),
+             "/strict" => ("200 OK", "text/html", "", b"<title>strict</title>".to_vec()),
++            "/tall" => (
++                "200 OK",
++                "text/html",
++                "",
++                b"<title>tall</title><body style=\"height:4000px\">tall</body>".to_vec(),
++            ),
+             "/restored-held" => (
+                 "200 OK",
+                 "text/html",
+@@ -1602,6 +1608,255 @@ document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: tru
+         let _ = std::fs::write(folder.join(hex(tab.as_str())), saved.to_string());
+     }
+ 
++    fn visited_three_pages(tab: &TabId, profile: &str, base: &str, seen: &Seen) -> bool {
++        let mut first = spec(tab, format!("{base}/strict"), seen);
++        first.profile = profile.into();
++        let mut visited = page::open(first).is_some() && wait(10, titled(seen, "strict"));
++        for (path, title) in [("/theme", "Theme removal"), ("/tall", "tall")] {
++            page::load(tab, &format!("{base}{path}"));
++            visited &= wait(10, titled(seen, title)) && wait(10, || !services::page_loading(tab));
++        }
++        visited
++    }
++
++    fn steps_to(tab: &TabId, step: fn(&TabId), url: &str) -> bool {
++        step(tab);
++        wait(10, || {
++            !services::page_loading(tab)
++                && page::web_of(tab).is_some_and(|web| page::current_url(&web) == url)
++        })
++    }
++
++    fn a_page_removed_from_history_leaves_the_back_list(
++        run: &mut Run,
++        base: &str,
++        server: &Server,
++    ) {
++        let (strict, theme, tall) = (
++            format!("{base}/strict"),
++            format!("{base}/theme"),
++            format!("{base}/tall"),
++        );
++        let new_seen = || -> Seen { Arc::new(Mutex::new(Vec::new())) };
++        let remove = |url: &String| {
++            page::forget_history_pages("native-test", std::slice::from_ref(url));
++        };
++        let other = TabId::new("native-removed-other");
++        let other_ready = visited_three_pages(&other, "native-other", base, &new_seen());
++
++        let closed = TabId::new("native-removed-closed");
++        let mut ready = visited_three_pages(&closed, "native-test", base, &new_seen());
++        page::close(&closed);
++        page::flush_history();
++        remove(&theme);
++        page::flush_history();
++        let seen = new_seen();
++        ready &= page::open(spec(&closed, tall.clone(), &seen)).is_some()
++            && wait(10, titled(&seen, "tall"))
++            && wait(10, || !services::page_loading(&closed));
++        let listed = page::pages_before(&closed);
++        run.check(
++            "a page removed from history is gone from a closed tab's back list",
++            ready && listed == [strict.clone()] && steps_to(&closed, page::go_back, &strict),
++        );
++        page::close(&closed);
++
++        let open = TabId::new("native-removed-open");
++        let seen = new_seen();
++        let ready = visited_three_pages(&open, "native-test", base, &seen);
++        let looks = || {
++            evaluated_on(
++                &open,
++                "post(\"result\", JSON.stringify([scrollY, document.querySelector(\"input\").value]))",
++            )
++        };
++        evaluated_on(
++            &open,
++            "document.body.prepend(document.createElement(\"input\")); document.querySelector(\"input\").value = \"typed\"; scrollTo(0, 700); post(\"result\", \"1\")",
++        );
++        let before = (page::document_count(&open), looks());
++        remove(&theme);
++        let listed = wait(5, || page::pages_before(&open) == [strict.clone()]);
++        pump(Duration::from_millis(300));
++        let after = (page::document_count(&open), looks());
++        let set_up = before.1.as_deref() == Some("[700,\"typed\"]");
++        if before != after || !set_up {
++            eprintln!("an open tab's documents, scroll and field: {before:?}, then {after:?}");
++        }
++        run.check(
++            "a page removed from history leaves an open tab's back list and nothing on the page moves",
++            ready && listed && before == after && set_up,
++        );
++        let replaced = format!("{base}/tall?replaced");
++        evaluated_on(
++            &open,
++            "history.replaceState({ kept: 1 }, \"\", \"/tall?replaced\"); scrollTo(0, 900); post(\"result\", \"1\")",
++        );
++        let followed = wait(5, || {
++            page::web_of(&open).is_some_and(|web| history_address(&web) == replaced)
++        });
++        run.check(
++            "an open tab's list follows the address its page takes after a removal",
++            followed && page::document_count(&open) == before.0,
++        );
++        pump(Duration::from_millis(500));
++        let left = steps_to(&open, page::go_back, &strict);
++        let returned = steps_to(&open, page::go_forward, &replaced);
++        let place = || {
++            evaluated_on(
++                &open,
++                "post(\"result\", JSON.stringify([Math.round(scrollY), history.state]))",
++            )
++        };
++        let restored = wait(5, || place().as_deref() == Some("[900,{\"kept\":1}]"));
++        if !(left && returned && restored) {
++            eprintln!("left {left}, returned {returned}, then {:?}", place());
++        }
++        run.check(
++            "Back skips the removed page, and Forward returns to the same place on the page",
++            left && returned && restored,
++        );
++        let told = event_count(&seen);
++        remove(&strict);
++        run.check(
++            "Back turns off when every page behind an open tab is removed",
++            wait(5, || {
++                last_navigation(&seen, told).is_some_and(|n| n.url == replaced && !n.can_go_back)
++            }) && page::pages_before(&open).is_empty(),
++        );
++        page::close(&open);
++
++        let loading = TabId::new("native-removed-loading");
++        let mut ready = visited_three_pages(&loading, "native-test", base, &new_seen());
++        let (asked, documents) = (pending_requests(server), page::document_count(&loading));
++        page::load(&loading, &format!("{base}/pending"));
++        ready &= wait(10, || pending_requests(server) > asked);
++        remove(&theme);
++        pump(Duration::from_millis(300));
++        let listed = || {
++            page::web_of(&loading)
++                .map_or(0, |web| unsafe { web.backForwardList().backList() }.count())
++        };
++        let untouched = services::page_loading(&loading) && listed() == 2;
++        let hidden = page::pages_before(&loading) == [strict.clone()];
++        let copy = TabId::new("native-removed-copy");
++        page::copy_history(&copy, &loading, "native-test");
++        page::stop(&loading);
++        let applied = wait(10, || listed() == 1) && page::document_count(&loading) == documents;
++        page::close(&loading);
++        let copied = page::open(spec(&copy, tall.clone(), &new_seen())).is_some()
++            && wait(10, || page::pages_before(&copy) == [strict.clone()]);
++        page::close(&copy);
++        if !(ready && untouched && hidden && copied && applied) {
++            eprintln!(
++                "removed while loading: ready {ready}, untouched {untouched}, hidden {hidden}, copied {copied}, applied {applied}"
++            );
++        }
++        run.check(
++            "a page removed during a load leaves the list once the load ends, and a copy at once",
++            ready && untouched && hidden && copied && applied,
++        );
++        drop(server.pending.lock().expect("pending request").take());
++
++        let tab = TabId::new("native-removed-step-loading");
++        let mut ready = visited_three_pages(&tab, "native-test", base, &new_seen());
++        let asked = pending_requests(server);
++        page::load(&tab, &format!("{base}/pending"));
++        ready &= wait(10, || pending_requests(server) > asked);
++        remove(&theme);
++        run.check(
++            "Back pressed during a load skips a page removed meanwhile",
++            ready && steps_to(&tab, page::go_back, &strict),
++        );
++        page::close(&tab);
++        drop(server.pending.lock().expect("pending request").take());
++
++        let tab = TabId::new("native-removed-step-queued");
++        let ready = visited_three_pages(&tab, "native-test", base, &new_seen());
++        content_rules::set_ready_for_test(false);
++        page::go_back(&tab);
++        let queued = content_rules::loads_waiting() > 0;
++        remove(&theme);
++        content_rules::set_ready_for_test(true);
++        let landed = wait(10, || {
++            page::web_of(&tab).is_some_and(|web| page::current_url(&web) == strict)
++        });
++        run.check(
++            "a Back waiting for the content rules skips a page removed meanwhile",
++            ready && queued && landed,
++        );
++        page::close(&tab);
++
++        let tab = TabId::new("native-removed-opening");
++        let ready = visited_three_pages(&tab, "native-test", base, &new_seen());
++        page::close(&tab);
++        page::flush_history();
++        content_rules::set_ready_for_test(false);
++        let opened = page::open(spec(&tab, tall.clone(), &new_seen())).is_some();
++        let queued = content_rules::loads_waiting() > 0;
++        remove(&theme);
++        content_rules::set_ready_for_test(true);
++        let listed =
++            page::web_of(&tab).map(|web| unsafe { web.backForwardList().backList() }.count());
++        run.check(
++            "a tab waiting for the content rules opens without a page removed meanwhile",
++            ready && opened && queued && listed == Some(1),
++        );
++        page::close(&tab);
++
++        let tab = TabId::new("native-removed-retiring");
++        let ready = visited_three_pages(&tab, "native-test", base, &new_seen());
++        let held = page::hold_retiring(&tab).is_some();
++        remove(&theme);
++        page::flush_history();
++        page::release_retiring(&tab);
++        page::flush_history();
++        let reopened = page::open(spec(&tab, tall.clone(), &new_seen())).is_some()
++            && wait(10, || page::pages_before(&tab) == [strict.clone()]);
++        run.check(
++            "a page removed while its tab changes engines isn't saved again",
++            ready && held && reopened,
++        );
++        page::close(&tab);
++
++        let tab = TabId::new("native-removed-crashed");
++        let seen = new_seen();
++        let ready = visited_three_pages(&tab, "native-test", base, &seen);
++        let process: i32 =
++            page::web_of(&tab).map_or(0, |web| unsafe { msg_send![&*web, _webProcessIdentifier] });
++        let crashed = process > 0
++            && std::process::Command::new("/bin/kill")
++                .args(["-9", &process.to_string()])
++                .status()
++                .is_ok_and(|status| status.success())
++            && wait(10, || any(&seen, |e| matches!(e, WebKitEvent::Crashed)));
++        let documents = page::document_count(&tab);
++        remove(&theme);
++        pump(Duration::from_millis(500));
++        run.check(
++            "a removal never loads a crashed page, and its Back skips the page",
++            ready
++                && crashed
++                && page::document_count(&tab) == documents
++                && !services::page_loading(&tab)
++                && steps_to(&tab, page::go_back, &strict),
++        );
++        page::close(&tab);
++
++        let kept_open = page::pages_before(&other) == [strict.clone(), theme.clone()];
++        page::close(&other);
++        page::flush_history();
++        let seen = new_seen();
++        let mut again = spec(&other, tall, &seen);
++        again.profile = "native-other".into();
++        let reopened = page::open(again).is_some() && wait(10, titled(&seen, "tall"));
++        run.check(
++            "another profile's tab keeps its back list",
++            other_ready && kept_open && reopened && page::pages_before(&other) == [strict, theme],
++        );
++        page::close(&other);
++    }
++
+     fn requested(server: &Server, path: &str) -> bool {
+         server.requests.lock().is_ok_and(|r| r.contains(path))
+     }
+@@ -2849,6 +3104,8 @@ true"#,
+             in_the_middle && opens_in_the_middle(&TabId::new("native-copy-of-closed")),
+         );
+ 
++        a_page_removed_from_history_leaves_the_back_list(&mut run, &base, &server);
++
+         let origin = format!("http://127.0.0.1:{}", server.port);
+         let cookie_seen: Seen = Arc::new(Mutex::new(Vec::new()));
+         let cookie_tab = TabId::new("native-cookie");
+diff --git a/crates/ardia-app/tests/macos_harnesses/webkit_tab_stores.rs b/crates/ardia-app/tests/macos_harnesses/webkit_tab_stores.rs
+index 31aaeedd6ff..4f05c46fcb4 100644
+--- a/crates/ardia-app/tests/macos_harnesses/webkit_tab_stores.rs
++++ b/crates/ardia-app/tests/macos_harnesses/webkit_tab_stores.rs
+@@ -636,6 +636,37 @@ mod macos {
+         );
+     }
+ 
++    fn pages_removed_from_history_reach_saved_webkit_tabs(run: &mut Run) {
++        let h = Harness::new();
++        let history = tempfile::tempdir().expect("a history folder");
++        page::set_history_dir(Some(history.path().to_path_buf()));
++        let folder = history.path().join("WebKit Tab History").join("p");
++        std::fs::create_dir_all(&folder).expect("a profile's tab history");
++        let saved = folder.join("AA");
++        let profile = h.state().profile_order[0].clone();
++        let url = "https://gone.example/".to_owned();
++        let mut reaches = |name: &str, remove: &dyn Fn()| {
++            std::fs::write(&saved, "unreadable").expect("a saved tab");
++            remove();
++            h.pump();
++            page::flush_history();
++            run.check(name, !saved.exists());
++        };
++        reaches("removing one page reaches saved WebKit tabs", &|| {
++            h.act(Action::RemoveHistory {
++                profile: profile.clone(),
++                url: url.clone(),
++            });
++        });
++        reaches("removing several pages reaches saved WebKit tabs", &|| {
++            h.act(Action::RemoveHistoryPages {
++                profile: profile.clone(),
++                urls: vec![url.clone()],
++            });
++        });
++        page::set_history_dir(None);
++    }
++
+     fn a_private_tab_closed_right_after_loading_writes_no_tab_history(run: &mut Run) {
+         let h = Harness::new();
+         let history = tempfile::tempdir().expect("a history folder");
+@@ -1020,6 +1051,7 @@ mod macos {
+         a_close_the_webkit_page_queued_before_a_switch_to_chromium_leaves_the_tab_open(&mut run);
+         a_closing_page_answers_its_waiting_popup_decision(&mut run);
+         a_private_tab_closed_right_after_loading_writes_no_tab_history(&mut run);
++        pages_removed_from_history_reach_saved_webkit_tabs(&mut run);
+         a_webkit_page_that_retitles_itself_keeps_one_history_visit_per_load(&mut run);
+         an_in_page_visit_after_back_from_the_cache_keeps_the_sites_icon(&mut run);
+         back_walks_the_pages_visited_in_webkit_once_across_an_engine_switch(&mut run);
+diff --git a/crates/ardia-state/src/history.rs b/crates/ardia-state/src/history.rs
+index df98e73e339..f0178d9f299 100644
+--- a/crates/ardia-state/src/history.rs
++++ b/crates/ardia-state/src/history.rs
+@@ -2,7 +2,7 @@ use crate::json;
+ use crate::model::Millis;
+ use crate::omnibox::suggest::PageRow;
+ use rows::Rows;
+-pub use rows::same_entry;
++pub use rows::{entry_key, same_entry};
+ use serde::{Deserialize, Serialize};
+ use std::cmp::Ordering;
+ use std::collections::BinaryHeap;
+diff --git a/crates/ardia-state/src/history/rows.rs b/crates/ardia-state/src/history/rows.rs
+index 8dff5eb16b2..f4a4422c2f1 100644
+--- a/crates/ardia-state/src/history/rows.rs
++++ b/crates/ardia-state/src/history/rows.rs
+@@ -48,19 +48,21 @@ pub(super) struct Rows {
+     len: usize,
+ }
+ 
+-fn key(url: &str) -> (&str, &str) {
++pub fn entry_key(url: &str) -> (&str, &str) {
+     (document_key(url), route_of(url))
+ }
+ 
+ pub fn same_entry(a: &str, b: &str) -> bool {
+-    key(a) == key(b)
++    entry_key(a) == entry_key(b)
+ }
+ 
+ fn key_at(blocks: &[Block], at: usize) -> (&str, &str) {
+-    key(&blocks[at / BLOCK][at % BLOCK]
+-        .as_ref()
+-        .expect("indexed history slot")
+-        .url)
++    entry_key(
++        &blocks[at / BLOCK][at % BLOCK]
++            .as_ref()
++            .expect("indexed history slot")
++            .url,
++    )
+ }
+ 
+ fn shard(hash: u64) -> usize {
+@@ -137,7 +139,7 @@ impl Rows {
+     }
+ 
+     fn position(&self, url: &str) -> Option<usize> {
+-        let k = key(url);
++        let k = entry_key(url);
+         let hash = self.hash.hash_one(k);
+         self.index
+             .get(shard(hash))?
+@@ -176,7 +178,7 @@ impl Rows {
+         if self.index.is_empty() {
+             *self = Self::with_capacity(0);
+         }
+-        let k = key(&entry.url);
++        let k = entry_key(&entry.url);
+         let hash = self.hash.hash_one(k);
+         let at = *Arc::make_mut(&mut self.index[shard(hash)])
+             .entry(
+diff --git a/crates/ardia-webkit/Cargo.toml b/crates/ardia-webkit/Cargo.toml
+index b2b0072383c..f087cac3c13 100644
+--- a/crates/ardia-webkit/Cargo.toml
++++ b/crates/ardia-webkit/Cargo.toml
+@@ -32,7 +32,7 @@ objc2.workspace = true
+ objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGColor", "CGColorSpace", "CGImage"] }
+ block2 = "0.6"
+ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSBitmapImageRep", "NSCell", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSText", "libc", "NSView", "NSWorkspace", "objc2-core-graphics", "objc2-uniform-type-identifiers"] }
+-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSAttributedString", "NSEnumerator", "NSDate", "NSSet", "NSHTTPCookie", "NSData", "NSDictionary", "NSError", "NSFileManager", "NSGeometry", "NSObject", "NSString", "NSURL", "NSURLRequest", "NSURLResponse", "NSValue", "NSArray", "NSBundle", "NSUUID", "NSRegularExpression", "NSRange", "NSObjCRuntime"] }
++objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSAttributedString", "NSEnumerator", "NSDate", "NSSet", "NSHTTPCookie", "NSData", "NSDictionary", "NSError", "NSFileManager", "NSGeometry", "NSObject", "NSString", "NSURL", "NSURLRequest", "NSURLResponse", "NSValue", "NSArray", "NSBundle", "NSUUID", "NSRegularExpression", "NSRange", "NSObjCRuntime", "NSPropertyList"] }
+ objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, features = ["std", "UTType"] }
+ objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-app-kit", "WKWebView", "WKWebViewConfiguration", "WKURLSchemeHandler", "WKURLSchemeTask", "WKUserContentController", "WKUserScript", "WKScriptMessage", "WKScriptMessageHandler", "WKWebsiteDataStore", "WKNavigationDelegate", "WKNavigationAction", "WKFrameInfo", "WKSecurityOrigin", "WKPreferences", "WKNavigation", "WKWebpagePreferences", "WKContentRuleList", "WKContentRuleListStore", "WKUIDelegate", "WKWindowFeatures", "WKBackForwardList", "WKBackForwardListItem", "WKFindConfiguration", "WKFindResult", "WKContentWorld", "WKNavigationResponse", "WKSnapshotConfiguration", "WKWebsiteDataRecord", "WKHTTPCookieStore", "WKPDFConfiguration", "WKScriptMessageHandlerWithReply", "objc2-core-foundation"] }
+ 
+diff --git a/crates/ardia-webkit/src/content_rules/mac.rs b/crates/ardia-webkit/src/content_rules/mac.rs
+index 0eccdb0aa3c..864b58f6dcd 100644
+--- a/crates/ardia-webkit/src/content_rules/mac.rs
++++ b/crates/ardia-webkit/src/content_rules/mac.rs
+@@ -25,7 +25,7 @@ use ardia_content_rules::{
+ };
+ 
+ mod isolation;
+-mod submission;
++pub(super) mod submission;
+ use isolation::isolate_uncompiled;
+ use submission::Gather;
+ 
+diff --git a/crates/ardia-webkit/src/content_rules/mac/submission.rs b/crates/ardia-webkit/src/content_rules/mac/submission.rs
+index 155b7de2514..d94e214d08d 100644
+--- a/crates/ardia-webkit/src/content_rules/mac/submission.rs
++++ b/crates/ardia-webkit/src/content_rules/mac/submission.rs
+@@ -55,6 +55,12 @@ fn submit_next(
+     submit(index, &json, finished);
+ }
+ 
++#[cfg(any(test, feature = "test-hooks"))]
++pub fn set_ready_for_test(ready: bool) {
++    super::with(|b| b.extras_ready = ready);
++    super::flush_waiters();
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/ardia-webkit/src/content_rules/macos.rs b/crates/ardia-webkit/src/content_rules/macos.rs
+index 6c8da0ae1fc..eb0a69ce83a 100644
+--- a/crates/ardia-webkit/src/content_rules/macos.rs
++++ b/crates/ardia-webkit/src/content_rules/macos.rs
+@@ -7,6 +7,9 @@ pub use mac::{
+     loads_waiting, pass_strict, settings_changed, start, state, strict_blocks, user_filters_text,
+ };
+ 
++#[cfg(any(test, feature = "test-hooks"))]
++pub use mac::submission::set_ready_for_test;
++
+ pub fn when_ready(seconds: f64, then: Box<dyn FnOnce()>) {
+     let held = ardia_profile::gate::hold(ardia_profile::gate::Gate::ContentRules);
+     mac::when_ready(
+diff --git a/crates/ardia-webkit/src/native_audit.rs b/crates/ardia-webkit/src/native_audit.rs
+index 84f649c5042..42fc2d0424a 100644
+--- a/crates/ardia-webkit/src/native_audit.rs
++++ b/crates/ardia-webkit/src/native_audit.rs
+@@ -275,6 +275,8 @@ fn message_sends(a: &mut Audit) {
+     class!(a, c"NSData", "dataWithBytes:length:", (*const c_void, usize) -> Got);
+     inst!(a, ?c"WKWebView", "setInteractionState:", (Object) -> ());
+     inst!(a, ?c"WKWebView", "interactionState", () -> MaybeGot);
++    inst!(a, ?c"WKWebView", "_restoreSessionState:andNavigate:", (Object, Bool) -> MaybeGot);
++    inst!(a, ?c"_WKSessionState", "initWithData:", (Object) -> Got);
+     class!(a, c"NSObject", "cancelPreviousPerformRequestsWithTarget:selector:object:", (Object, Sel, Maybe) -> ());
+     inst!(a, c"NSArray", "count", () -> usize);
+     inst!(a, c"NSArray", "objectAtIndex:", (usize) -> *mut AnyObject);
+diff --git a/crates/ardia-webkit/src/page/macos/commands.rs b/crates/ardia-webkit/src/page/macos/commands.rs
+index 4c83add64f6..1f61fa7d412 100644
+--- a/crates/ardia-webkit/src/page/macos/commands.rs
++++ b/crates/ardia-webkit/src/page/macos/commands.rs
+@@ -20,9 +20,9 @@ pub fn load(tab: &TabId, url: &str) {
+ }
+ 
+ pub fn pages_before(tab: &TabId) -> Vec<String> {
+-    let web = with_page(tab, |page| page.web.clone());
+-    web.map(|web| unsafe { web.backForwardList().backList() })
+-        .map(|list| list.iter().map(|item| item_url(&item)).collect())
++    let page = with_page(tab, |page| (page.web.clone(), page.delegate.clone()));
++    page.map(|(web, delegate)| removed::kept_items(&delegate, &web).behind)
++        .map(|items| items.iter().map(|item| item_url(item)).collect())
+         .unwrap_or_default()
+ }
+ 
+diff --git a/crates/ardia-webkit/src/page/macos/delegate.rs b/crates/ardia-webkit/src/page/macos/delegate.rs
+index e15aa5ef17b..244809cfd45 100644
+--- a/crates/ardia-webkit/src/page/macos/delegate.rs
++++ b/crates/ardia-webkit/src/page/macos/delegate.rs
+@@ -26,6 +26,7 @@ define_class!(
+             #[unsafe(method(webView:didStartProvisionalNavigation:))]
+             unsafe fn started(&self, web: &WKWebView, navigation: Option<&WKNavigation>) {
+                 self.track_stop(StoppedLoad::started);
++                self.ivars().process_gone.set(false);
+                 self.ivars().site_data_navigation.replace(navigation.map(|navigation| navigation.retain()));
+                 let by = drop_waiting_for_page_navigation(self, navigation);
+                 provisional_started(self, web);
+@@ -91,6 +92,7 @@ define_class!(
+                 self.track_stop(StoppedLoad::settled);
+                 with_safety(self, |s| s.pending_block_pages.clear());
+                 self.ivars().early_stop.borrow_mut().process_gone();
++                self.ivars().process_gone.set(true);
+                 reveal_initial_page(web);
+                 if let Some(tab) = self.ivars().tab.borrow().as_ref()
+                     && let Some(host) = crate::host::current()
+@@ -346,7 +348,9 @@ crate::context_menu::mac::present(
+                     if self.ivars().stopped_load.get().owes_stop() {
+                         stop_load(self, &web);
+                     }
++                    removed::drop_removed_pages(self);
+                     let mut nav = snapshot(&web);
++                    removed::hide_removed_steps(self, &web, &mut nav);
+                     if let Some(color) = self.ivars().reported_theme.borrow().clone() {
+                         nav.theme_color = Some(color);
+                     }
+diff --git a/crates/ardia-webkit/src/page/macos/gate.rs b/crates/ardia-webkit/src/page/macos/gate.rs
+index e722cb47836..b79d0673b76 100644
+--- a/crates/ardia-webkit/src/page/macos/gate.rs
++++ b/crates/ardia-webkit/src/page/macos/gate.rs
+@@ -1,3 +1,5 @@
++use objc2_web_kit::WKBackForwardListItem;
++
+ use super::*;
+ 
+ pub(super) fn queue_step(tab: TabId, web: &Retained<WKWebView>, ticket: u64, step: Step) {
+@@ -39,12 +41,29 @@ impl StepTarget for OpeningPage {
+         let Some(delegate) = delegate_of(&self.tab) else {
+             return;
+         };
++        removed::drop_removed_pages(&delegate);
+         let list = unsafe { self.web.backForwardList() };
+-        let back = unsafe { list.backItem() }.map(|item| item_url(&item));
+-        let forward = unsafe { list.forwardItem() }.map(|item| item_url(&item));
++        let skips = removed::removals_wait(&delegate);
++        let (behind, ahead) = if skips {
++            let mut kept = removed::kept_items(&delegate, &self.web);
++            (kept.behind.pop(), kept.ahead.into_iter().next())
++        } else {
++            unsafe { (list.backItem(), list.forwardItem()) }
++        };
++        let skip_to = |item: &Option<Retained<WKBackForwardListItem>>| {
++            let item = item.as_deref()?;
++            unsafe { self.web.goToBackForwardListItem(item) }
++        };
++        let back = behind.as_deref().map(item_url);
++        let forward = ahead.as_deref().map(item_url);
+         let shown = Some(current_url(&self.web));
+         let (sent, asked) = unsafe {
+             match step {
++                Step::Back | Step::LeaveError if skips && behind.is_some() => {
++                    (skip_to(&behind), back)
++                }
++                Step::Forward if skips => (skip_to(&ahead), forward),
++                Step::Back if skips => (None, None),
+                 Step::Back => (self.web.goBack(), back),
+                 Step::Forward => (self.web.goForward(), forward),
+                 Step::Reload { from_origin } => match take_error_reload(&delegate) {
+@@ -52,7 +71,7 @@ impl StepTarget for OpeningPage {
+                     None if from_origin => (self.web.reloadFromOrigin(), shown),
+                     None => (self.web.reload(), shown),
+                 },
+-                Step::LeaveError if self.web.canGoBack() => (self.web.goBack(), back),
++                Step::LeaveError if behind.is_some() => (self.web.goBack(), back),
+                 Step::LeaveError => {
+                     leave_error(&delegate);
+                     (start_loading(&self.web, "about:blank"), None)
+@@ -68,7 +87,7 @@ impl StepTarget for OpeningPage {
+     }
+ }
+ 
+-pub(super) fn item_url(item: &objc2_web_kit::WKBackForwardListItem) -> String {
++pub(super) fn item_url(item: &WKBackForwardListItem) -> String {
+     unsafe { item.URL() }
+         .absoluteString()
+         .map(|url| url.to_string())
+diff --git a/crates/ardia-webkit/src/page/macos/lifecycle.rs b/crates/ardia-webkit/src/page/macos/lifecycle.rs
+index b6243d987b7..3b1cdc9e251 100644
+--- a/crates/ardia-webkit/src/page/macos/lifecycle.rs
++++ b/crates/ardia-webkit/src/page/macos/lifecycle.rs
+@@ -221,8 +221,12 @@ impl FirstLoadTarget for OpeningPage {
+     }
+ 
+     fn restore(&self, state: &[u8]) -> bool {
+-        let restored = apply_history(&self.web, state);
+-        if restored && let Some(delegate) = delegate_of(&self.tab) {
++        let delegate = delegate_of(&self.tab);
++        let restored = delegate
++            .as_deref()
++            .and_then(|delegate| removed::kept_state(delegate, state))
++            .is_some_and(|kept| apply_history(&self.web, &kept));
++        if restored && let Some(delegate) = delegate {
+             note_asked(&delegate, Some(committed_url(&self.web)));
+             note_restoring(&delegate);
+             delegate.emit(WebKitEvent::HistoryRestored(pages_before(&self.tab)));
+diff --git a/crates/ardia-webkit/src/page/macos/mod.rs b/crates/ardia-webkit/src/page/macos/mod.rs
+index 860888f329f..af8a14b2b78 100644
+--- a/crates/ardia-webkit/src/page/macos/mod.rs
++++ b/crates/ardia-webkit/src/page/macos/mod.rs
+@@ -119,6 +119,7 @@ pub struct Ivars {
+     find: RefCell<FindState>,
+     muted: Cell<bool>,
+     committed_document: Cell<i32>,
++    process_gone: Cell<bool>,
+     committed_origin: RefCell<Option<String>>,
+     held_decisions: RefCell<Vec<HeldDecision>>,
+     reported_theme: RefCell<Option<String>>,
+@@ -178,6 +179,7 @@ impl Ivars {
+             find: RefCell::new(FindState::default()),
+             muted: Cell::new(false),
+             committed_document: Cell::new(0),
++            process_gone: Cell::new(false),
+             committed_origin: RefCell::new(None),
+             held_decisions: RefCell::new(Vec::new()),
+             reported_theme: RefCell::new(None),
+diff --git a/crates/ardia-webkit/src/page/mod.rs b/crates/ardia-webkit/src/page/mod.rs
+index ea3e6c933aa..b04653628a5 100644
+--- a/crates/ardia-webkit/src/page/mod.rs
++++ b/crates/ardia-webkit/src/page/mod.rs
+@@ -11,13 +11,13 @@ pub use platform::{
+     adopt_held, capture_history, clear_browsing_data, close, close_main_pump,
+     closed_before_adoption, committed_document, copy_history, count, document_count, drop_held,
+     end_private_session, evaluate, exit_fullscreen, find, flush_history, focus,
+-    focus_fullscreen_window, forget_external_asks, generation, go_back, go_forward, has,
+-    held_count, held_in_store, history_save_scheduled, history_saved_by, hold_retiring, holds,
+-    is_held_in_fullscreen, is_in_fullscreen, keep_copied_history, live_tab_for, load, open,
+-    open_blocked, pages_before, picture, popup_decisions_waiting, profile_of, recolor_backdrop,
+-    release_retiring, reload, resolve_external, retiring_tabs, retiring_view, set_history_dir,
+-    set_muted, set_visible, set_zoom, shown_in_window, stop, stop_capture, stop_finding, view,
+-    view_has_fullscreen_window, when_fullscreen_exits, zoom_step,
++    focus_fullscreen_window, forget_external_asks, forget_history_pages, generation, go_back,
++    go_forward, has, held_count, held_in_store, history_save_scheduled, history_saved_by,
++    hold_retiring, holds, is_held_in_fullscreen, is_in_fullscreen, keep_copied_history,
++    live_tab_for, load, open, open_blocked, pages_before, picture, popup_decisions_waiting,
++    profile_of, recolor_backdrop, release_retiring, reload, resolve_external, retiring_tabs,
++    retiring_view, set_history_dir, set_muted, set_visible, set_zoom, shown_in_window, stop,
++    stop_capture, stop_finding, view, view_has_fullscreen_window, when_fullscreen_exits, zoom_step,
+ };
+ 
+ pub static FRAUD_WARNINGS: std::sync::atomic::AtomicBool =
+diff --git a/crates/ardia-webkit/src/page/platform.rs b/crates/ardia-webkit/src/page/platform.rs
+index 84660395257..64a36843b67 100644
+--- a/crates/ardia-webkit/src/page/platform.rs
++++ b/crates/ardia-webkit/src/page/platform.rs
+@@ -255,6 +255,8 @@ pub fn flush_history() {}
+ 
+ pub fn capture_history() {}
+ 
++pub fn forget_history_pages(_: &str, _: &[String]) {}
++
+ pub fn copy_history(_: &TabId, _: &TabId, _: &str) {}
+ 
+ pub fn keep_copied_history(_: impl Fn(&TabId) -> bool) {}
+diff --git a/crates/ardia-webkit/src/page_safety.rs b/crates/ardia-webkit/src/page_safety.rs
+index ab1d3242bcc..981ad02f701 100644
+--- a/crates/ardia-webkit/src/page_safety.rs
++++ b/crates/ardia-webkit/src/page_safety.rs
+@@ -8,6 +8,9 @@ use std::sync::{Mutex as SafetyMutex, OnceLock as SafetyOnce};
+ 
+ #[path = "page_safety/examined.rs"]
+ mod examined;
++#[path = "page_safety/removed.rs"]
++mod removed;
++pub use removed::forget_history_pages;
+ 
+ use crate::page_events::PageEvent;
+ use crate::page_text::{self as text, Interstitial};
+@@ -318,6 +321,7 @@ struct Safety {
+     last_popup: u64,
+     pending_hsts: Option<(String, String)>,
+     history_generation: u64,
++    removed_pages: removed::RemovedPages,
+     strict_url: Option<String>,
+     pending_block_pages: PendingBlockPages<Retained<WKNavigation>>,
+ }
+@@ -2224,6 +2228,11 @@ enum HistoryJob {
+     Write(HistorySave),
+     Remove(PathBuf),
+     RemoveSince(PathBuf, std::time::SystemTime),
++    RemovePages(
++        PathBuf,
++        std::sync::Arc<[String]>,
++        std::sync::Arc<HistoryQueue>,
++    ),
+     EmptyTrash(PathBuf),
+     Answer(PathBuf, ClearAnswer),
+     Flush(std::sync::mpsc::Sender<()>),
+@@ -2266,6 +2275,7 @@ enum HistoryOutcome {
+     TrashEmptied(PathBuf),
+     RangeCleared(PathBuf),
+     RangeInTrash(PathBuf),
++    RemovalEnded(PathBuf, std::sync::Arc<[String]>, bool),
+     Answer(PathBuf, ClearAnswer),
+ }
+ 
+@@ -2304,6 +2314,7 @@ fn run_history_job(job: HistoryJob) -> HistoryOutcome {
+                 }
+             }
+         },
++        HistoryJob::RemovePages(folder, gone, queue) => removed::run_removal(folder, gone, &queue),
+         HistoryJob::EmptyTrash(tabs) => match empty_history_trash(&tabs) {
+             Ok(()) => HistoryOutcome::TrashEmptied(tabs),
+             Err(problem) => {
+@@ -2406,6 +2417,7 @@ struct HistoryBacklog {
+     uncleared: HashSet<PathBuf>,
+     in_trash: HashSet<PathBuf>,
+     last_removal: HashMap<PathBuf, bool>,
++    removed_pages: Vec<removed::RemovedBatch>,
+ }
+ 
+ #[derive(Default)]
+@@ -2492,17 +2504,18 @@ impl HistoryQueue {
+                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                 }
+             };
+-            let clearing = match job.get() {
++            let failed = match job.get() {
+                 HistoryJob::Remove(folder)
+                 | HistoryJob::RemoveSince(folder, _)
+-                | HistoryJob::EmptyTrash(folder) => Some(folder.clone()),
+-                _ => None,
++                | HistoryJob::EmptyTrash(folder) => HistoryOutcome::StillOnDisk(folder.clone()),
++                HistoryJob::RemovePages(folder, gone, _) => {
++                    HistoryOutcome::RemovalEnded(folder.clone(), gone.clone(), false)
++                }
++                _ => HistoryOutcome::SnapshotFailed,
+             };
+             let outcome =
+                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run(run_history_job)))
+-                    .unwrap_or_else(|_| {
+-                        clearing.map_or(HistoryOutcome::SnapshotFailed, HistoryOutcome::StillOnDisk)
+-                    });
++                    .unwrap_or(failed);
+             self.record(outcome);
+         }
+     }
+@@ -2518,7 +2531,7 @@ impl HistoryQueue {
+             HistoryOutcome::Done => {}
+             HistoryOutcome::SnapshotFailed => backlog.snapshot_failed = true,
+             HistoryOutcome::Cleared(folder) => {
+-                backlog.uncleared.remove(&folder);
++                backlog.end_clear(&folder);
+                 backlog.in_trash.remove(&folder);
+                 backlog.last_removal.insert(folder, true);
+             }
+@@ -2527,7 +2540,7 @@ impl HistoryQueue {
+                 backlog.last_removal.insert(folder, false);
+             }
+             HistoryOutcome::StillInTrash(folder) => {
+-                backlog.uncleared.remove(&folder);
++                backlog.end_clear(&folder);
+                 backlog.in_trash.insert(folder.clone());
+                 backlog.last_removal.insert(folder, true);
+             }
+@@ -2539,6 +2552,9 @@ impl HistoryQueue {
+                 backlog.in_trash.insert(folder.clone());
+                 backlog.last_removal.insert(folder, true);
+             }
++            HistoryOutcome::RemovalEnded(folder, gone, cleaned) => {
++                backlog.end_removal(&folder, &gone, cleaned);
++            }
+             HistoryOutcome::TrashEmptied(tabs) => {
+                 backlog.uncleared.remove(&tabs);
+                 backlog.in_trash.retain(|folder| !folder.starts_with(&tabs));
+@@ -2575,10 +2591,7 @@ impl HistoryQueue {
+             return Settled::RUNNING;
+         }
+         let backlog = self.backlog();
+-        Settled::of(
+-            true,
+-            !backlog.snapshot_failed && backlog.uncleared.is_empty() && backlog.in_trash.is_empty(),
+-        )
++        Settled::of(true, backlog.succeeded())
+     }
+ }
+ 
+@@ -2871,7 +2884,7 @@ pub fn copy_history(copy: &TabId, source: &TabId, profile: &str) {
+         current
+             .then(|| page.delegate.web())
+             .flatten()
+-            .and_then(|web| live_history(&web))
++            .and_then(|web| removed::kept_history(&page.delegate, &web))
+     })
+     .flatten();
+     let Some((url, state)) = live.or_else(|| saved_history(&folder, source)) else {
+@@ -2921,6 +2934,7 @@ fn saved_history(folder: &std::path::Path, tab: &TabId) -> Option<(String, Vec<u
+     if history_marker(folder, "forgotten").exists() {
+         return None;
+     }
++    let gone = removed::waiting_removals(folder);
+     let file = folder.join(text::hex_upper(tab.as_str()));
+     let opened_file::Opened::File(handle, info) =
+         opened_file::open(&file, opened_file::Links::Follow)
+@@ -2945,7 +2959,8 @@ fn saved_history(folder: &std::path::Path, tab: &TabId) -> Option<(String, Vec<u
+     let bytes = base64::engine::general_purpose::STANDARD
+         .decode(state)
+         .ok()?;
+-    Some((url.to_owned(), bytes))
++    let kept = removed::without_pages(&bytes, &gone)?.into_owned();
++    Some((url.to_owned(), kept))
+ }
+ 
+ fn history_to_restore(web: &WKWebView, spec: &PageSpec) -> Option<SavedHistory> {
+@@ -3116,16 +3131,8 @@ fn clear_history(profile: &str, since_ms: Option<f64>, done: Box<dyn FnOnce(bool
+             }
+         },
+     };
+-    let delegates: Vec<Retained<PageDelegate>> = PAGES.with(|pages| {
+-        pages
+-            .borrow()
+-            .values()
+-            .filter(|page| *page.delegate.ivars().profile.borrow() == profile)
+-            .map(|page| page.delegate.clone())
+-            .collect()
+-    });
+-    for delegate in &delegates {
+-        cancel_history_save(delegate);
++    for delegate in removed::delegates_in(profile) {
++        cancel_history_save(&delegate);
+     }
+     {
+         let _publishing = history_publishing();
+@@ -3287,7 +3294,7 @@ fn history_snapshot(delegate: &PageDelegate) -> Option<HistorySave> {
+     if generation != history_generation(&folder) {
+         return None;
+     }
+-    let (url, bytes) = live_history(&web)?;
++    let (url, bytes) = removed::kept_history(delegate, &web)?;
+     let file = folder.join(text::hex_upper(tab.as_str()));
+     let body = serde_json::json!({
+         "version": 1,
+@@ -4158,6 +4165,133 @@ mod history_tests {
+         assert!(history_saved_by(soon()).succeeded);
+     }
+ 
++    fn session_state(pages: &[&str], shown: usize) -> Vec<u8> {
++        let entry = |url: &&str| {
++            format!("<dict><key>SessionHistoryEntryURL</key><string>{url}</string></dict>")
++        };
++        let entries: String = pages.iter().map(entry).collect();
++        format!(
++            "\0\0\0\u{2}<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>SessionHistory</key><dict><key>SessionHistoryCurrentIndex</key><integer>{shown}</integer><key>SessionHistoryEntries</key><array>{entries}</array></dict></dict></plist>"
++        )
++        .into_bytes()
++    }
++
++    #[test]
++    fn a_removed_page_leaves_saved_tabs_and_is_hidden_while_the_removal_waits() {
++        use base64::Engine as _;
++        own_history_queue();
++        let dir = tempfile::tempdir().unwrap();
++        set_history_dir(Some(dir.path().to_path_buf()));
++        let folder = history_folder("Default").unwrap();
++        std::fs::create_dir_all(&folder).unwrap();
++        let (first, gone, last) = (
++            "https://a.example/",
++            "https://b.example/",
++            "https://c.example/",
++        );
++        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
++        let save = |tab: &str, state: &[u8]| {
++            let state = base64::engine::general_purpose::STANDARD.encode(state);
++            let body = serde_json::json!({ "version": 1, "url": last, "state": state });
++            let file = folder.join(text::hex_upper(tab));
++            std::fs::write(&file, body.to_string()).unwrap();
++            written_at(&file, old);
++            (file.clone(), std::fs::read(&file).unwrap())
++        };
++        let (listing, _) = save("listing", &session_state(&[first, gone, last, gone], 2));
++        let (unrelated, bytes) = save("unrelated", &session_state(&[first, last], 1));
++        let (shown, shown_bytes) = save("shown", &session_state(&[first, gone], 1));
++        let (unreadable, _) = save("unreadable", b"not a session");
++        let state_of = |tab: &str| saved_history(&folder, &TabId::new(tab)).map(|(_, state)| state);
++        let lists = |state: &[u8], url: &str| {
++            let left = removed::without_pages(state, &[url.to_owned()]);
++            matches!(left, Some(std::borrow::Cow::Owned(_)))
++        };
++
++        refuse_history_worker(true);
++        forget_history_pages("Default", &[gone.to_owned()]);
++        let waiting = state_of("listing").unwrap();
++        assert!(listing.exists() && !lists(&waiting, gone) && lists(&waiting, first));
++        assert!(state_of("unreadable").is_none());
++        refuse_history_worker(false);
++        let soon = std::time::Instant::now() + std::time::Duration::from_secs(5);
++        assert!(history_saved_by(soon).succeeded);
++        assert!(removed::waiting_removals(&folder).is_empty());
++
++        let cleaned = state_of("listing").unwrap();
++        assert!(cleaned.starts_with(b"\0\0\0\x02bplist00"));
++        assert!(!lists(&cleaned, gone) && lists(&cleaned, first));
++        assert!(
++            !unreadable.exists(),
++            "a list nobody can read could hold the page"
++        );
++        assert_eq!(std::fs::read(&unrelated).unwrap(), bytes);
++        assert_eq!(
++            std::fs::read(&shown).unwrap(),
++            shown_bytes,
++            "the page a tab reopens on stays"
++        );
++        for file in [&listing, &unrelated, &shown] {
++            assert_eq!(std::fs::metadata(file).unwrap().modified().unwrap(), old);
++        }
++        set_history_dir(None);
++    }
++
++    #[test]
++    fn an_address_still_loading_leaves_a_saved_tab_when_its_page_is_removed() {
++        let (shown, gone) = ("https://a.example/", "https://b.example/");
++        let list = String::from_utf8(session_state(&[shown], 0)).unwrap();
++        let key = "<key>ProvisionalURL</key>";
++        let loading = |url: &str| {
++            let with = format!("<plist version=\"1.0\"><dict>{key}<string>{url}</string>");
++            list.replace("<plist version=\"1.0\"><dict>", &with)
++        };
++        let gone_pages = [gone.to_owned()];
++        let trims = |state: String| {
++            removed::without_pages(state.as_bytes(), &gone_pages)
++                .unwrap()
++                .into_owned()
++        };
++        let trimmed = trims(loading(gone));
++        assert!(trimmed.starts_with(b"\0\0\0\x02bplist00"));
++        let name = b"ProvisionalURL";
++        assert!(!trimmed.windows(name.len()).any(|bytes| bytes == name));
++        assert_eq!(trims(loading(shown)), loading(shown).into_bytes());
++    }
++
++    #[test]
++    fn a_failed_removal_ends_with_the_next_one_that_works_or_a_full_clear() {
++        own_history_queue();
++        let dir = tempfile::tempdir().unwrap();
++        set_history_dir(Some(dir.path().to_path_buf()));
++        let folder = history_folder("Default").unwrap();
++        let stuck = folder.join("STUCK");
++        let settle = || {
++            let soon = std::time::Instant::now() + std::time::Duration::from_secs(5);
++            let settled = history_saved_by(soon);
++            assert!(settled.finished);
++            settled.succeeded
++        };
++        let fail = |url: &str| {
++            std::fs::create_dir_all(&stuck).unwrap();
++            forget_history_pages("Default", &[url.to_owned()]);
++            assert!(!settle(), "a removal that failed wasn't reported");
++            assert_eq!(removed::waiting_removals(&folder), [url]);
++            std::fs::remove_dir(&stuck).unwrap();
++        };
++
++        fail("https://a.example/");
++        forget_history_pages("Default", &["https://b.example/".to_owned()]);
++        assert!(settle());
++        assert!(removed::waiting_removals(&folder).is_empty());
++
++        fail("https://c.example/");
++        let _ = clear_default(None);
++        assert!(settle());
++        assert!(removed::waiting_removals(&folder).is_empty());
++        set_history_dir(None);
++    }
++
+     #[test]
+     fn a_history_test_hook_fires_only_for_its_own_folder() {
+         let dir = tempfile::tempdir().unwrap();
+diff --git a/crates/ardia-webkit/src/page_safety/removed.rs b/crates/ardia-webkit/src/page_safety/removed.rs
+new file mode 100644
+index 00000000000..592bb77c7ec
+--- /dev/null
++++ b/crates/ardia-webkit/src/page_safety/removed.rs
+@@ -0,0 +1,400 @@
++use std::borrow::Cow;
++use std::collections::HashSet;
++use std::io::{Error, Result, Write as _};
++use std::path::Path;
++use std::sync::Arc;
++
++use ardia_state::history::entry_key;
++use base64::{Engine as _, engine::general_purpose::STANDARD};
++use objc2::rc::{Allocated, autoreleasepool};
++use objc2::runtime::AnyClass;
++use objc2_foundation::{
++    NSData, NSMutableArray, NSMutableDictionary, NSPropertyListFormat,
++    NSPropertyListMutabilityOptions, NSPropertyListSerialization, ns_string,
++};
++use objc2_web_kit::WKBackForwardListItem;
++
++use super::*;
++
++const STATE_HEADER_BYTES: usize = 4;
++const NOTE_PLACE: &str = "globalThis.ardiaPlace = [scrollX, scrollY]; null";
++const RETURN_TO_PLACE: &str =
++    "scrollTo({ left: ardiaPlace[0], top: ardiaPlace[1], behavior: \"instant\" }); null";
++
++#[derive(Default)]
++pub(super) struct RemovedPages {
++    urls: Vec<String>,
++    tried: Option<(usize, usize)>,
++}
++
++pub(super) struct RemovedBatch {
++    folder: PathBuf,
++    gone: Arc<[String]>,
++    failed: bool,
++}
++
++impl HistoryBacklog {
++    pub(super) fn end_removal(&mut self, folder: &Path, gone: &Arc<[String]>, cleaned: bool) {
++        if cleaned {
++            self.forget_failed_removals(folder);
++            self.removed_pages.retain(|b| !Arc::ptr_eq(&b.gone, gone));
++        } else {
++            let batches = self.removed_pages.iter_mut();
++            batches
++                .filter(|b| Arc::ptr_eq(&b.gone, gone))
++                .for_each(|b| b.failed = true);
++        }
++    }
++
++    pub(super) fn end_clear(&mut self, folder: &Path) {
++        self.uncleared.remove(folder);
++        self.forget_failed_removals(folder);
++    }
++
++    pub(super) fn succeeded(&self) -> bool {
++        !self.snapshot_failed
++            && self.uncleared.is_empty()
++            && self.in_trash.is_empty()
++            && !self.removed_pages.iter().any(|b| b.failed)
++    }
++
++    fn forget_failed_removals(&mut self, folder: &Path) {
++        self.removed_pages
++            .retain(|b| !b.failed || b.folder != folder);
++    }
++}
++
++fn entries_of(gone: &[String]) -> HashSet<(&str, &str)> {
++    gone.iter().map(|url| entry_key(url)).collect()
++}
++
++pub(super) fn without_pages<'a>(state: &'a [u8], gone: &[String]) -> Option<Cow<'a, [u8]>> {
++    if gone.is_empty() {
++        return Some(Cow::Borrowed(state));
++    }
++    let gone = entries_of(gone);
++    autoreleasepool(|_| {
++        let (header, list) = state.split_at_checked(STATE_HEADER_BYTES)?;
++        let root = unsafe {
++            NSPropertyListSerialization::propertyListWithData_options_format_error(
++                &NSData::with_bytes(list),
++                NSPropertyListMutabilityOptions::MutableContainers,
++                std::ptr::null_mut(),
++            )
++        };
++        let root = root.ok()?.downcast::<NSMutableDictionary>().ok()?;
++        let history = root.objectForKey(ns_string!("SessionHistory"))?;
++        let history = history.downcast::<NSMutableDictionary>().ok()?;
++        let entries = history.objectForKey(ns_string!("SessionHistoryEntries"))?;
++        let entries = entries.downcast::<NSMutableArray>().ok()?;
++        let shown = history.objectForKey(ns_string!("SessionHistoryCurrentIndex"))?;
++        let shown = shown.downcast::<NSNumber>().ok()?.as_usize();
++        let mut dropped = Vec::new();
++        for at in 0..entries.len() {
++            let entry = entries.objectAtIndex(at).downcast::<NSDictionary>().ok()?;
++            let url = entry.objectForKey(ns_string!("SessionHistoryEntryURL"))?;
++            let url = url.downcast::<NSString>().ok()?.to_string();
++            if at != shown && gone.contains(&entry_key(&url)) {
++                dropped.push(at);
++            }
++        }
++        if shown >= entries.len() {
++            return None;
++        }
++        let loading = root.objectForKey(ns_string!("ProvisionalURL"));
++        let loading = loading.and_then(|url| url.downcast::<NSString>().ok());
++        let loads_gone = loading.is_some_and(|url| gone.contains(&entry_key(&url.to_string())));
++        if dropped.is_empty() && !loads_gone {
++            return Some(Cow::Borrowed(state));
++        }
++        if loads_gone {
++            root.removeObjectForKey(ns_string!("ProvisionalURL"));
++        }
++        for at in dropped.iter().rev() {
++            entries.removeObjectAtIndex(*at);
++        }
++        let before = dropped.iter().filter(|at| **at < shown).count();
++        let key = ProtocolObject::from_ref(ns_string!("SessionHistoryCurrentIndex"));
++        unsafe { history.setObject_forKey(&NSNumber::new_usize(shown - before), key) };
++        let list = unsafe {
++            NSPropertyListSerialization::dataWithPropertyList_format_options_error(
++                &root,
++                NSPropertyListFormat::BinaryFormat_v1_0,
++                0,
++            )
++        };
++        Some(Cow::Owned([header, &list.ok()?.to_vec()].concat()))
++    })
++}
++
++fn rewrite_file(own: &Folder, file: &str, gone: &[String]) -> Option<()> {
++    let data = own.read_bounded(file, MAX_COPIED_HISTORY_BYTES).ok()??;
++    let mut saved = serde_json::from_slice::<serde_json::Value>(&data).ok()?;
++    let state = STANDARD.decode(saved.get("state")?.as_str()?).ok()?;
++    let Cow::Owned(kept) = without_pages(&state, gone)? else {
++        return Some(());
++    };
++    saved["state"] = STANDARD.encode(kept).into();
++    let modified = own.regular_modified(file).ok()??;
++    let partial = format!("{file}.partial");
++    own.remove(&partial);
++    let published = own.append(&partial).and_then(|mut staged| {
++        staged.write_all(&serde_json::to_vec(&saved)?)?;
++        staged.set_modified(modified)?;
++        own.rename(&partial, file)
++    });
++    if published.is_err() {
++        own.remove(&partial);
++    }
++    published.ok()
++}
++
++fn remove_pages(folder: &Path, gone: &[String]) -> Result<()> {
++    let Some((parent, name)) = history_parent(folder, false)? else {
++        return Ok(());
++    };
++    if parent.entry(&name)?.is_none() {
++        return Ok(());
++    }
++    let own = parent.folder_at(&name)?;
++    let mut left = Ok(());
++    for file in own.all_names()? {
++        if rewrite_file(&own, &file, gone).is_none() {
++            own.remove(&file);
++            if own.entry(&file)?.is_some() {
++                left = Err(Error::other("a tab history file stayed"));
++            }
++        }
++    }
++    left
++}
++
++pub(super) fn run_removal(
++    folder: PathBuf,
++    gone: Arc<[String]>,
++    queue: &HistoryQueue,
++) -> HistoryOutcome {
++    let mut all = removals_in(queue, &folder, |b| b.failed);
++    all.extend_from_slice(&gone);
++    let cleaned = remove_pages(&folder, &all)
++        .inspect_err(|problem| {
++            log::warn!("[webkit] pages removed from history are still on disk: {problem}");
++        })
++        .is_ok();
++    HistoryOutcome::RemovalEnded(folder, gone, cleaned)
++}
++
++fn removals_in(
++    queue: &HistoryQueue,
++    folder: &Path,
++    wanted: impl Fn(&RemovedBatch) -> bool,
++) -> Vec<String> {
++    let backlog = queue.backlog();
++    let batches = backlog.removed_pages.iter();
++    batches
++        .filter(|b| b.folder == folder && wanted(b))
++        .flat_map(|b| b.gone.iter().cloned())
++        .collect()
++}
++
++pub(super) fn waiting_removals(folder: &Path) -> Vec<String> {
++    removals_in(history_queue(), folder, |_| true)
++}
++
++pub(super) fn delegates_in(profile: &str) -> Vec<Retained<PageDelegate>> {
++    let listed = |pages: &RefCell<HashMap<TabId, Page>>| -> Vec<Retained<PageDelegate>> {
++        pages
++            .borrow()
++            .values()
++            .filter(|page| *page.delegate.ivars().profile.borrow() == profile)
++            .map(|page| page.delegate.clone())
++            .collect()
++    };
++    let mut delegates = PAGES.with(listed);
++    delegates.extend(RETIRING.with(listed));
++    delegates
++}
++
++pub fn forget_history_pages(profile: &str, gone: &[String]) {
++    let Some(folder) = history_folder(profile).filter(|_| !profile.contains('@')) else {
++        return;
++    };
++    if gone.is_empty() {
++        return;
++    }
++    COPIED_HISTORY.with(|copies| {
++        copies.borrow_mut().retain(|_, copied| {
++            if copied.profile != profile {
++                return true;
++            }
++            let kept = without_pages(&copied.state, gone).map(Cow::into_owned);
++            kept.map(|kept| copied.state = kept).is_some()
++        });
++    });
++    for delegate in delegates_in(profile) {
++        with_safety(&delegate, |s| s.removed_pages.urls.extend_from_slice(gone));
++        drop_removed_pages(&delegate);
++    }
++    let gone: Arc<[String]> = gone.into();
++    let queue = history_queue();
++    queue.backlog().removed_pages.push(RemovedBatch {
++        folder: folder.clone(),
++        gone: gone.clone(),
++        failed: false,
++    });
++    queue_history(HistoryJob::RemovePages(folder, gone, queue.clone()));
++}
++
++fn removed_from(delegate: &PageDelegate) -> Vec<String> {
++    known_safety(delegate, |s| s.removed_pages.urls.clone()).unwrap_or_default()
++}
++
++pub(super) fn kept_state(delegate: &PageDelegate, state: &[u8]) -> Option<Vec<u8>> {
++    without_pages(state, &removed_from(delegate)).map(Cow::into_owned)
++}
++
++pub(super) fn kept_history(delegate: &PageDelegate, web: &WKWebView) -> Option<(String, Vec<u8>)> {
++    let (url, state) = live_history(web)?;
++    Some((url, kept_state(delegate, &state)?))
++}
++
++pub(super) fn removals_wait(delegate: &PageDelegate) -> bool {
++    known_safety(delegate, |s| !s.removed_pages.urls.is_empty()).unwrap_or(false)
++}
++
++pub(super) struct KeptItems {
++    pub(super) behind: Vec<Retained<WKBackForwardListItem>>,
++    pub(super) ahead: Vec<Retained<WKBackForwardListItem>>,
++}
++
++pub(super) fn kept_items(delegate: &PageDelegate, web: &WKWebView) -> KeptItems {
++    let gone = removed_from(delegate);
++    let gone = entries_of(&gone);
++    let kept = |item: &Retained<WKBackForwardListItem>| !gone.contains(&entry_key(&item_url(item)));
++    let list = unsafe { web.backForwardList() };
++    let (behind, ahead) = unsafe { (list.backList(), list.forwardList()) };
++    KeptItems {
++        behind: behind.iter().filter(kept).collect(),
++        ahead: ahead.iter().filter(kept).collect(),
++    }
++}
++
++pub(super) fn hide_removed_steps(
++    delegate: &PageDelegate,
++    web: &WKWebView,
++    nav: &mut WebKitNavigation,
++) {
++    if removals_wait(delegate) {
++        let kept = kept_items(delegate, web);
++        nav.can_go_back = !kept.behind.is_empty();
++        nav.can_go_forward = !kept.ahead.is_empty();
++    }
++}
++
++fn shows_current_item(delegate: &PageDelegate, web: &WKWebView) -> bool {
++    let ivars = delegate.ivars();
++    let item = unsafe { web.backForwardList().currentItem() };
++    let shown = shown_address(web).and_then(|url| url.absoluteString());
++    ivars.committed_document.get() > 0
++        && !ivars.process_gone.get()
++        && item
++            .zip(shown)
++            .is_some_and(|(item, shown)| item_url(&item) == shown.to_string())
++}
++
++pub(super) fn drop_removed_pages(delegate: &PageDelegate) {
++    let Some(web) = delegate.web().filter(|_| removals_wait(delegate)) else {
++        return;
++    };
++    let first_load = &delegate.ivars().first_load;
++    if still_loading(&web)
++        || first_load.waiting()
++        || first_load.holding_page()
++        || !shows_current_item(delegate, &web)
++        || !can_relist(&web)
++    {
++        return;
++    }
++    let shown = current_item(&web);
++    let gone = removed_from(delegate);
++    let attempt = Some((shown, gone.len()));
++    let tried = with_safety(delegate, |s| {
++        std::mem::replace(&mut s.removed_pages.tried, attempt)
++    });
++    if tried == attempt {
++        return;
++    }
++    let Some((_, state)) = live_history(&web) else {
++        return;
++    };
++    let Some(kept) = without_pages(&state, &gone) else {
++        return;
++    };
++    let changed = matches!(kept, Cow::Owned(_));
++    if changed {
++        if !relist(&web, &kept) {
++            return;
++        }
++        run_in_page(&web, NOTE_PLACE);
++        stay_on_current_item(&web);
++        run_in_page(&web, RETURN_TO_PLACE);
++    }
++    let relisted = current_item(&web);
++    with_safety(delegate, |s| {
++        s.removed_pages = RemovedPages::default();
++        for popup in s.popups.iter_mut().filter(|popup| popup.item == shown) {
++            popup.item = relisted;
++        }
++    });
++    if changed {
++        save_history_sync(delegate);
++        delegate.queue_navigation();
++    }
++}
++
++fn run_in_page(web: &WKWebView, script: &str) {
++    let Some(mtm) = MainThreadMarker::new() else {
++        return;
++    };
++    unsafe {
++        let world = WKContentWorld::worldWithName(ns_string!("ardia"), mtm);
++        web.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
++            &ns(script),
++            None,
++            &world,
++            None,
++        );
++    }
++}
++
++fn stay_on_current_item(web: &WKWebView) {
++    if let Some(item) = unsafe { web.backForwardList().currentItem() } {
++        unsafe { web.goToBackForwardListItem(&item) };
++    }
++}
++
++fn can_relist(web: &WKWebView) -> bool {
++    let reads = AnyClass::get(c"_WKSessionState").is_some_and(|class| unsafe {
++        msg_send![class, instancesRespondToSelector: sel!(initWithData:)]
++    });
++    reads
++        && responds(web, sel!(interactionState))
++        && responds(web, sel!(_restoreSessionState:andNavigate:))
++}
++
++fn relist(web: &WKWebView, state: &[u8]) -> bool {
++    let Some(class) = AnyClass::get(c"_WKSessionState") else {
++        return false;
++    };
++    let data = NSData::with_bytes(state);
++    unsafe {
++        let made: Allocated<AnyObject> = msg_send![class, alloc];
++        let session: Option<Retained<AnyObject>> = msg_send![made, initWithData: &*data];
++        let Some(session) = session else {
++            return false;
++        };
++        let _: Option<Retained<WKNavigation>> =
++            msg_send![web, _restoreSessionState: &*session, andNavigate: false];
++    }
++    true
++}
+diff --git a/scripts/gpui-invariants.test.mjs b/scripts/gpui-invariants.test.mjs
+index 2f657626ae3..bedddb40522 100644
+--- a/scripts/gpui-invariants.test.mjs
++++ b/scripts/gpui-invariants.test.mjs
+@@ -1699,13 +1699,19 @@ test("every WebKit request, even one inside define_class!, is sent only from the
+       const raw = /^start_loading$/.test(fn?.name ?? "") && /loadRequest|loadFileURL/.test(call[0]);
+       const gatedLoad = fn?.name === "load" && /FirstLoadTarget$/.test(trait) && /start_loading/.test(call[0]);
+       const gatedStep = fn?.name === "step" && /StepTarget$/.test(trait);
+-      if (!raw && !gatedLoad && !gatedStep) {
++      const stays = fn?.name === "stay_on_current_item" && path.endsWith("/page_safety/removed.rs") && /goToBackForwardListItem/.test(call[0]);
++      if (!raw && !gatedLoad && !gatedStep && !stays) {
+         const line = code.slice(0, call.index).split("\n").length;
+         offenders.push(`${path}:${line} ${call[0].replace(/\s+/g, " ")} in fn ${fn?.name ?? "?"}`);
+       }
+     }
+   }
+   assert.deepEqual(offenders, [], "send WebKit requests only from FirstLoadTarget::load or StepTarget::step behind content_rules::when_ready");
++  const removed = maskLiterals(production(read("crates/ardia-webkit/src/page_safety/removed.rs")));
++  assert.match(functionBody(removed, "stay_on_current_item"), /^\{\s*if let Some\(item\) = unsafe \{ web\.backForwardList\(\)\.currentItem\(\) \} \{\s*unsafe \{ web\.goToBackForwardListItem\(&item\) \};\s*\}\s*\}$/,
++    "only a page staying on its own entry may skip the gate: WebKit adopts the entry without a request");
++  assert.match(functionBody(removed, "drop_removed_pages"), /\|\| !shows_current_item\(delegate, &web\)[^]*\brelist\([^]*\bstay_on_current_item\(/,
++    "going to an entry the page doesn't show would load it");
+   const delegate = maskLiterals(production(read("crates/ardia-webkit/src/page/macos/delegate.rs")));
+   const loadUrl = delegate.match(/#\[unsafe\(method\(ardiaLoadUrl:\)\)\]\s*fn\s+(\w+)/);
+   assert.ok(loadUrl, "the strict-blocker proceed selector ardiaLoadUrl: is missing");
+diff --git a/spec/desktop-stubs/ardia-webkit.page.json b/spec/desktop-stubs/ardia-webkit.page.json
+index 62663928f20..9c310a68ea2 100644
+--- a/spec/desktop-stubs/ardia-webkit.page.json
++++ b/spec/desktop-stubs/ardia-webkit.page.json
+@@ -20,6 +20,7 @@
+     "focus_fullscreen_window": "desktop-only:webkit-engine-is-macos-only",
+     "follow_default_zoom": "desktop-only:webkit-engine-is-macos-only",
+     "forget_external_asks": "desktop-only:webkit-engine-is-macos-only",
++    "forget_history_pages": "desktop-only:webkit-engine-is-macos-only",
+     "generation": "desktop-only:webkit-engine-is-macos-only",
+     "go_back": "desktop-only:webkit-engine-is-macos-only",
+     "go_forward": "desktop-only:webkit-engine-is-macos-only",
+diff --git a/tools/lint-rules/rules/webkit-load-outside-rules-gate.yml b/tools/lint-rules/rules/webkit-load-outside-rules-gate.yml
+index 13d60ca24e7..adba7d682a2 100644
+--- a/tools/lint-rules/rules/webkit-load-outside-rules-gate.yml
++++ b/tools/lint-rules/rules/webkit-load-outside-rules-gate.yml
+@@ -9,6 +9,17 @@ ignores:
+   - crates/**/tests/**
+   - crates/**/tests.rs
+ utils:
++  stays-on-current-item:
++    kind: call_expression
++    regex: '^web\.goToBackForwardListItem\(&item\)$'
++    inside:
++      stopBy: end
++      kind: function_item
++      all:
++        - has:
++            field: name
++            regex: ^stay_on_current_item$
++        - regex: 'let Some\(item\) = unsafe \{ web\.backForwardList\(\)\.currentItem\(\) \}'
+   in-gated-load:
+     inside:
+       stopBy: end
+@@ -71,6 +82,8 @@ rule:
+               regex: ^(goBack|goForward|reload|reloadFromOrigin|goToBackForwardListItem)$
+         - not:
+             matches: in-gated-step
++        - not:
++            matches: stays-on-current-item
+     - all:
+         - kind: macro_invocation
+           regex: '\bstart_loading\s*\(|\b(loadRequest|loadFileURL|loadFileURL_allowingReadAccessToURL|goBack|goForward|reloadFromOrigin|goToBackForwardListItem)\b|\.\s*reload\s*\(|[\[,]\s*reload\s*\]|sel!\(\s*reload\s*\)'
+diff --git a/tools/lint-rules/tests/webkit-load-outside-rules-gate-test.yml b/tools/lint-rules/tests/webkit-load-outside-rules-gate-test.yml
+index 57cbb7b9043..ae1c376e5a2 100644
+--- a/tools/lint-rules/tests/webkit-load-outside-rules-gate-test.yml
++++ b/tools/lint-rules/tests/webkit-load-outside-rules-gate-test.yml
+@@ -8,7 +8,10 @@ valid:
+   - 'pub fn reload(tab: &TabId, ignore_cache: bool) { queue_page_step(tab, Step::Reload { from_origin: ignore_cache }, |page| !still_idle(&page.web)); }'
+   - 'define_class!( impl PageDelegate { #[unsafe(method(ardiaLoadUrl:))] fn load_url_later(&self, url: &NSString) { queue_delegate_load(self, url.to_string()); } } );'
+   - 'fn page_action() { let html = format!(r#"<a id="reload" href="{reload}">Reload</a>"#, reload = page_action("reload", token)); }'
++  - 'fn stay_on_current_item(web: &WKWebView) { if let Some(item) = unsafe { web.backForwardList().currentItem() } { unsafe { web.goToBackForwardListItem(&item) }; } }'
+ invalid:
++  - 'fn stay_on_current_item(web: &WKWebView) { if let Some(item) = unsafe { web.backForwardList().backItem() } { unsafe { web.goToBackForwardListItem(&item) }; } }'
++  - 'fn relist(web: &WKWebView) { if let Some(item) = unsafe { web.backForwardList().currentItem() } { unsafe { web.goToBackForwardListItem(&item) }; } }'
+   - 'pub fn load(tab: &TabId, url: &str) { with_page(tab, |page| { start_loading(&page.web, url); }); }'
+   - 'impl Page { fn load(&self, url: &str) { start_loading(&self.web, url); } }'
+   - 'pub fn load(tab: &TabId, url: &str) { with_page(tab, |page| unsafe { page.web.loadRequest(&request); }); }'
