@@ -48,19 +48,21 @@ pub(super) struct Rows {
     len: usize,
 }
 
-fn key(url: &str) -> (&str, &str) {
+pub fn entry_key(url: &str) -> (&str, &str) {
     (document_key(url), route_of(url))
 }
 
 pub fn same_entry(a: &str, b: &str) -> bool {
-    key(a) == key(b)
+    entry_key(a) == entry_key(b)
 }
 
 fn key_at(blocks: &[Block], at: usize) -> (&str, &str) {
-    key(&blocks[at / BLOCK][at % BLOCK]
-        .as_ref()
-        .expect("indexed history slot")
-        .url)
+    entry_key(
+        &blocks[at / BLOCK][at % BLOCK]
+            .as_ref()
+            .expect("indexed history slot")
+            .url,
+    )
 }
 
 fn shard(hash: u64) -> usize {
@@ -137,7 +139,7 @@ impl Rows {
     }
 
     fn position(&self, url: &str) -> Option<usize> {
-        let k = key(url);
+        let k = entry_key(url);
         let hash = self.hash.hash_one(k);
         self.index
             .get(shard(hash))?
@@ -176,7 +178,7 @@ impl Rows {
         if self.index.is_empty() {
             *self = Self::with_capacity(0);
         }
-        let k = key(&entry.url);
+        let k = entry_key(&entry.url);
         let hash = self.hash.hash_one(k);
         let at = *Arc::make_mut(&mut self.index[shard(hash)])
             .entry(
