@@ -1,5 +1,5 @@
 set -uo pipefail
-side=$1; out=film-15908/out; mkdir -p "$out"; sw_vers -productVersion
+side=$1; out=film-15908/out-$side; mkdir -p "$out"; sw_vers -productVersion
 if [ "$side" = before ]; then git apply -R film-15908/fix.patch || exit 4; fi
 echo "fix in the source: $(grep -rlc 'fn forget_history_pages' crates/ardia-webkit/src | wc -l)"
 export ARDIACORE_ENGINE_TABLE="$PWD/film-15908/engine.tsv"
